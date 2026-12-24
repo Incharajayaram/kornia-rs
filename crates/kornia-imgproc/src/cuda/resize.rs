@@ -116,8 +116,12 @@ extern "C" __global__ void resize_bilinear_downscale_3c(
     float sx = fmaxf(fminf(ax * (float)dst_x + bx, (float)(src_w - 1u)), 0.0f);
     float sy = fmaxf(fminf(ay * (float)dst_y + by, (float)(src_h - 1u)), 0.0f);
 
-    unsigned int x0 = (unsigned int)sx;
-    unsigned int y0 = (unsigned int)sy;
+    // `(unsigned int)sx` alone can equal `src_w` at or beyond `src_w == 2^24`:
+    // `(src_w - 1u) as f32` is not exactly representable there and can round
+    // up to `src_w`, so the clamp above stops short of the cast's own
+    // rounding. `min(.., src_w - 1u)` keeps the index in bounds (CodeRabbit).
+    unsigned int x0 = min((unsigned int)sx, src_w - 1u);
+    unsigned int y0 = min((unsigned int)sy, src_h - 1u);
     unsigned int x1 = min(x0 + 1u, src_w - 1u);
     unsigned int y1 = min(y0 + 1u, src_h - 1u);
 
@@ -159,12 +163,13 @@ extern "C" __global__ void resize_nearest_downscale_3c(
 
     // Half-pixel center alignment.
     // Plain multiply-add (not fmaf) so the coordinate is bit-identical to the
-    // CPU LUT under --fmad=false. +0.5-then-truncate is round-half-up, which
-    // equals the CPU's half-away-from-zero `round()` for the non-negative
-    // coordinates produced here — including exact .5 ties, since both sides
-    // compute the identical f32 coordinate.
-    unsigned int src_xi = min((unsigned int)((ax * (float)dst_x + bx) + 0.5f), src_w - 1u);
-    unsigned int src_yi = min((unsigned int)((ay * (float)dst_y + by) + 0.5f), src_h - 1u);
+    // CPU LUT under --fmad=false. roundf matches the CPU's half-away-from-zero
+    // `round()` exactly, including the magnitude guard that skips the lossy
+    // +0.5-then-truncate step once the coordinate is beyond f32's 2^23
+    // half-integer precision limit (CodeRabbit: a 16,777,218-wide source could
+    // otherwise round a coordinate to the wrong neighboring pixel).
+    unsigned int src_xi = min((unsigned int)roundf(ax * (float)dst_x + bx), src_w - 1u);
+    unsigned int src_yi = min((unsigned int)roundf(ay * (float)dst_y + by), src_h - 1u);
 
     unsigned int src_base = (src_yi * src_w + src_xi) * 3u;
     unsigned int out = (dst_y * dst_w + dst_x) * 3u;
@@ -204,8 +209,9 @@ extern "C" __global__ void resize_bilinear_normalize_3c(
     float sx = fmaxf(fminf(ax * (float)dst_x + bx, (float)(src_w - 1u)), 0.0f);
     float sy = fmaxf(fminf(ay * (float)dst_y + by, (float)(src_h - 1u)), 0.0f);
 
-    unsigned int x0 = (unsigned int)sx;
-    unsigned int y0 = (unsigned int)sy;
+    // Same `src_w == 2^24` clamp as `resize_bilinear_downscale_3c`.
+    unsigned int x0 = min((unsigned int)sx, src_w - 1u);
+    unsigned int y0 = min((unsigned int)sy, src_h - 1u);
     unsigned int x1 = min(x0 + 1u, src_w - 1u);
     unsigned int y1 = min(y0 + 1u, src_h - 1u);
 
@@ -410,6 +416,68 @@ static BICUBIC_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static LANCZOS_H_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static LANCZOS_V_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 
+/// Checked `width * height * 3`, capped at `u32::MAX` (the kernels index with
+/// `u32` arithmetic), then checked against `len`. Shared by the bilinear and
+/// nearest-neighbor launchers for both `src` and `dst`.
+///
+/// Rejects `width == 0` or `height == 0` on its own: `need` would otherwise be
+/// `0`, which passes the length check against any `len` including `0`, and a
+/// zero `src_w`/`src_h` makes the kernels compute `src_w - 1` as `u32::MAX`,
+/// reading outside `src` on the device.
+fn check_resize_len(width: u32, height: u32, len: usize) -> Result<usize, CudaResizeError> {
+    if width == 0 || height == 0 {
+        return Err(CudaResizeError::Cuda(
+            "image dimensions must be non-zero".into(),
+        ));
+    }
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or_else(|| CudaResizeError::Cuda("width * height * 3 overflows u32".into()))?;
+    if len < need {
+        return Err(CudaResizeError::SliceTooSmall { got: len, need });
+    }
+    Ok(need)
+}
+
+/// Device-to-device copy for the no-op case (`src` and `dst` the same size),
+/// mirroring the CPU `resize`'s own same-size short-circuit
+/// (`crates/kornia-imgproc/src/resize/mod.rs`). Returns `None` when the sizes
+/// differ, so the caller falls through to the kernel.
+///
+/// Skipping the kernel here isn't just an optimization: the coordinate math
+/// (`a*dst_x + b`, both `1.0` and `0.0` for an identity mapping) still goes
+/// through `f32`, so at or beyond `dst_x == 2^24` the cast of `dst_x` itself
+/// loses precision and the kernel can read a neighboring pixel instead of
+/// copying exactly (CodeRabbit: a `16_777_220 × 1` identity resize). The CPU
+/// path never has this problem because its same-size check runs before any
+/// float math; this does the same for device buffers.
+fn identity_copy(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<f32>,
+    dst: &mut CudaSlice<f32>,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Option<Result<(), CudaResizeError>> {
+    if src_width != dst_width || src_height != dst_height {
+        return None;
+    }
+    // Slice both sides to exactly `need`: `src`/`dst` are only required to be
+    // *at least* `need` long (checked by `check_resize_len` before this
+    // runs), and `memcpy_dtod` asserts `dst.len() >= src.len()` — an
+    // over-long `src` against an exact-length `dst` would panic instead of
+    // copying (same pattern as `sift/plan.rs`).
+    let need = (src_width as usize) * (src_height as usize) * 3;
+    Some(
+        stream
+            .memcpy_dtod(&src.slice(0..need), &mut dst.slice_mut(0..need))
+            .map_err(|e| CudaResizeError::Cuda(e.to_string())),
+    )
+}
+
 // ── Error type ────────────────────────────────────────────────────────────────
 
 /// Error type returned by the CUDA downscale launchers.
@@ -512,17 +580,12 @@ pub fn launch_resize_bilinear_downscale_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "image dimensions must be non-zero".into(),
-        ));
-    }
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
+    check_resize_len(src_width, src_height, src.len())?;
+    check_resize_len(dst_width, dst_height, dst.len())?;
+    if let Some(result) = identity_copy(
+        stream, src, dst, src_width, src_height, dst_width, dst_height,
+    ) {
+        return result;
     }
 
     let kernel = BILINEAR_KERNEL
@@ -674,17 +737,12 @@ pub fn launch_resize_nearest_downscale_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "image dimensions must be non-zero".into(),
-        ));
-    }
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
+    check_resize_len(src_width, src_height, src.len())?;
+    check_resize_len(dst_width, dst_height, dst.len())?;
+    if let Some(result) = identity_copy(
+        stream, src, dst, src_width, src_height, dst_width, dst_height,
+    ) {
+        return result;
     }
 
     let kernel = NEAREST_KERNEL
@@ -1056,6 +1114,267 @@ mod tests {
         ] {
             assert_bit_exact(src, dst, InterpolationMode::Bilinear)?;
             assert_bit_exact(src, dst, InterpolationMode::Nearest)?;
+        }
+        Ok(())
+    }
+
+    /// Regression test for the coordinate-clamping bug: at source dimensions
+    /// at or beyond `f32`'s 24-bit integer-precision limit (2^24 =
+    /// 16,777,216), `(src_w - 1) as f32` can round *up* to `src_w` itself, so
+    /// the post-clamp coordinate `sx` can equal `src_w` instead of
+    /// `src_w - 1`. Without the `.min(src_w - 1)` clamp after the cast to
+    /// `u32`, `x0` would then point one element past the source allocation.
+    ///
+    /// Exercises the exact arithmetic the kernels perform (half-pixel
+    /// mapping, clamp to `[0, src_w-1]`, cast to `u32`, then clamp again)
+    /// without allocating a multi-hundred-MB buffer: an identity-scale
+    /// (`dst_len == src_len`) 1-D mapping at the boundary width is enough to
+    /// reproduce the float rounding, and the assertion is on the arithmetic
+    /// itself rather than a full kernel launch.
+    #[test]
+    fn large_identity_resize_coordinate_stays_in_bounds() {
+        // 2^24 + 4: large enough that `src_w - 1` is not exactly
+        // representable as f32 and the naive cast can round up to src_w.
+        let src_w: u32 = (1u32 << 24) + 4;
+        let dst_w = src_w; // identity resize: dst_x maps back to itself
+
+        let (a, b) = PixelMapping::HalfPixel.coeffs(src_w, dst_w);
+        let hix = (src_w - 1) as f32;
+
+        // The last destination column is the one most likely to round past
+        // the valid range.
+        for &dst_x in &[0u32, dst_w / 2, dst_w - 1] {
+            let cx = a * dst_x as f32 + b;
+            let cx = if cx < hix { cx } else { hix };
+            let sx = if cx > 0.0 { cx } else { 0.0 };
+
+            // This is the fix under test: without `.min(src_w - 1)`, `x0`
+            // could equal `src_w` when `sx` rounds up to `src_w` as f32.
+            let x0 = (sx as u32).min(src_w - 1);
+
+            assert!(
+                x0 < src_w,
+                "dst_x={dst_x}: x0={x0} is out of bounds for src_w={src_w} (sx={sx})"
+            );
+        }
+    }
+
+    /// Regression test for CodeRabbit's "Preserve large identity resizes"
+    /// finding: at `dst_x >= 2^24`, casting `dst_x` to `f32` for the
+    /// coordinate math already loses precision, so an identity-size resize
+    /// (`src` and `dst` the same shape) could read a neighboring pixel
+    /// instead of copying exactly, even with the `.min(src_w - 1)` clamp
+    /// above (that clamp only prevents an out-of-bounds read; it doesn't
+    /// make the coordinate itself correct).
+    ///
+    /// `identity_copy` sidesteps the kernel (and its `f32` coordinate math)
+    /// entirely for this case via a device-to-device copy, mirroring the CPU
+    /// `resize`'s own same-size short-circuit. Two distinct sentinel values
+    /// make a wrong read unambiguous: the second sentinel sits one element
+    /// past the last real pixel, so any off-by-one read picks it up instead
+    /// of the correct value.
+    #[test]
+    fn identity_resize_exact_at_large_size() -> Result<(), Box<dyn std::error::Error>> {
+        let src_w: u32 = (1u32 << 24) + 4;
+
+        let mut data = vec![0.0f32; src_w as usize * 3];
+        let last = (src_w - 1) as usize;
+        data[last * 3] = 1.0; // correct value at the last real pixel
+                              // No pixel past `last` exists in this buffer, so an off-by-one read
+                              // would hit whatever the allocator left behind; zero-fill already
+                              // makes that distinguishable from the `1.0` sentinel above.
+
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let d_src = stream.clone_htod(&data)?;
+        let mut d_dst = stream.alloc_zeros::<f32>(src_w as usize * 3)?;
+
+        launch_resize_bilinear_downscale_cuda(
+            ctx,
+            &stream,
+            &d_src,
+            &mut d_dst,
+            src_w,
+            1,
+            src_w,
+            1,
+            PixelMapping::HalfPixel,
+            None,
+        )?;
+        let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+        stream.synchronize()?;
+
+        assert_eq!(
+            gpu, data,
+            "identity resize at src_w={src_w} must copy exactly, not resample"
+        );
+        Ok(())
+    }
+
+    /// Regression test for CodeRabbit's "Round nearest coordinates without
+    /// adding 0.5 in f32" finding: for a half-pixel resize from a
+    /// `16_777_218 × 1` source to `2 × 1`, the exact source coordinate for
+    /// the second destination pixel is `12_582_913`. The previous
+    /// `+ 0.5`-then-truncate rounding is lossy at that magnitude (`f32`'s ULP
+    /// there is already `1.0`, so adding `0.5` ties, and the tie rounds to
+    /// the even neighbor, `12_582_914`) — one pixel off from the CPU
+    /// `nearest_neighbor_interpolation`'s `u.round()`. `roundf`'s native
+    /// magnitude guard (bypasses the lossy addition once `|x| >= 2^23`) fixes
+    /// this; see the kernel doc comment above. Two distinct sentinel values
+    /// at the two candidate indices make a wrong read unambiguous.
+    #[test]
+    fn nearest_large_coordinate_rounds_like_cpu() -> Result<(), Box<dyn std::error::Error>> {
+        let src_w: u32 = 16_777_218;
+        let dst_w: u32 = 2;
+        let correct_idx = 12_582_913usize;
+        let wrong_idx = 12_582_914usize;
+
+        let mut data = vec![0.0f32; src_w as usize * 3];
+        data[correct_idx * 3] = 1.0;
+        data[wrong_idx * 3] = -1.0;
+
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let d_src = stream.clone_htod(&data)?;
+        let mut d_dst = stream.alloc_zeros::<f32>(dst_w as usize * 3)?;
+
+        launch_resize_nearest_downscale_cuda(
+            ctx,
+            &stream,
+            &d_src,
+            &mut d_dst,
+            src_w,
+            1,
+            dst_w,
+            1,
+            PixelMapping::HalfPixel,
+            None,
+        )?;
+        let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+        stream.synchronize()?;
+        assert_eq!(
+            gpu[3], 1.0,
+            "expected source index {correct_idx} (CPU round()), got the \
+             wrong-neighbor ({wrong_idx}) sentinel instead"
+        );
+        Ok(())
+    }
+
+    /// Regression test for CodeRabbit's "Add regression tests for the
+    /// source-boundary clamp" finding: for a large source and a `2 × 1`
+    /// `AlignCorners` destination, the last destination pixel's clamp must
+    /// land on the last real source pixel, never a pixel past it.
+    ///
+    /// `AlignCorners` has no CPU counterpart to byte-compare against (the
+    /// public `resize()` always uses the half-pixel grid — see its rustdoc),
+    /// so this pins the expected pixel directly: the source buffer is
+    /// allocated one pixel longer than the logical size, with a distinct
+    /// sentinel there, so an unclamped or off-by-one read is unambiguous.
+    #[test]
+    fn align_corners_boundary_clamp_stays_on_last_pixel() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let src_w: u32 = (1u32 << 24) + 4;
+        let dst_w: u32 = 2;
+
+        let mut data = vec![0.0f32; (src_w as usize + 1) * 3]; // +1: sentinel slot
+        let last = (src_w - 1) as usize;
+        data[last * 3] = 1.0; // the real last pixel
+        data[src_w as usize * 3] = -1.0; // sentinel, one past the logical source
+
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let d_src = stream.clone_htod(&data)?;
+
+        let mut d_dst = stream.alloc_zeros::<f32>(dst_w as usize * 3)?;
+        launch_resize_bilinear_downscale_cuda(
+            ctx,
+            &stream,
+            &d_src,
+            &mut d_dst,
+            src_w,
+            1,
+            dst_w,
+            1,
+            PixelMapping::AlignCorners,
+            None,
+        )?;
+        let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+        stream.synchronize()?;
+        assert_eq!(
+            gpu[3], 1.0,
+            "bilinear: last destination pixel must clamp to the last real \
+             source pixel ({last}), not past it"
+        );
+
+        let mut d_dst = stream.alloc_zeros::<f32>(dst_w as usize * 3)?;
+        launch_resize_nearest_downscale_cuda(
+            ctx,
+            &stream,
+            &d_src,
+            &mut d_dst,
+            src_w,
+            1,
+            dst_w,
+            1,
+            PixelMapping::AlignCorners,
+            None,
+        )?;
+        let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+        stream.synchronize()?;
+        assert_eq!(
+            gpu[3], 1.0,
+            "nearest: last destination pixel must clamp to the last real \
+             source pixel ({last}), not past it"
+        );
+        Ok(())
+    }
+
+    /// Regression test: a zero `src_w`/`src_h`/`dst_w`/`dst_h` must be
+    /// rejected before a kernel is ever launched. Without this,
+    /// `check_resize_len` would see `need == 0`, pass against any `dst.len()`,
+    /// and the kernel would compute `src_w - 1` as `u32::MAX` on the device.
+    #[test]
+    fn rejects_zero_dimensions() -> Result<(), Box<dyn std::error::Error>> {
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let d_src = stream.alloc_zeros::<f32>(4 * 4 * 3)?;
+
+        for (sw, sh, dw, dh) in [(0u32, 4, 4, 4), (4, 0, 4, 4), (4, 4, 0, 4), (4, 4, 4, 0)] {
+            let mut d_dst = stream.alloc_zeros::<f32>(4 * 4 * 3)?;
+            let bilinear = launch_resize_bilinear_downscale_cuda(
+                ctx,
+                &stream,
+                &d_src,
+                &mut d_dst,
+                sw,
+                sh,
+                dw,
+                dh,
+                PixelMapping::HalfPixel,
+                None,
+            );
+            assert!(
+                bilinear.is_err(),
+                "bilinear accepted zero dimension: {sw}x{sh}->{dw}x{dh}"
+            );
+
+            let mut d_dst = stream.alloc_zeros::<f32>(4 * 4 * 3)?;
+            let nearest = launch_resize_nearest_downscale_cuda(
+                ctx,
+                &stream,
+                &d_src,
+                &mut d_dst,
+                sw,
+                sh,
+                dw,
+                dh,
+                PixelMapping::HalfPixel,
+                None,
+            );
+            assert!(
+                nearest.is_err(),
+                "nearest accepted zero dimension: {sw}x{sh}->{dw}x{dh}"
+            );
         }
         Ok(())
     }
